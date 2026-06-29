@@ -34,7 +34,16 @@ Scripts (`scripts/`):
   plate, for coherent motion.
 - `frames_to_sheet.py` — Mode 2: normalizes per-frame output (locks scale/position)
   into a clean transparent grid sheet.
+- `interpolate_frames.py` — Mode 2: synthesizes motion-compensated in-betweens
+  (keyframe-then-interpolate) for extra fluidity.
+- `video_to_frames.py` — Path C: extract a time range from an existing video clip
+  into per-frame PNGs.
+- `remove_bg_ml.py` — ML keyer: shape-based (U²-Net) background removal for subjects
+  the color keyers can't separate (white-on-white, photos, video frames).
 - `spritesheet_to_animation.py` — shared: any sheet → the three animated files.
+
+There's also a second entry point — **Path C** — that skips generation entirely and
+turns an existing **video clip** into the same three looping, transparent files.
 
 A Google Gemini API key is required for generation. Set it once via the
 `GEMINI_API_KEY` environment variable, or create
@@ -50,6 +59,13 @@ never stored in the skill. Model details and the exact API shape are in
 - **Path B — convert an existing sprite sheet.** The user already has a grid of
   frames (their own, or one made earlier). Skip generation; go straight to convert
   (set `--label-crop` if the sheet prints a caption under each frame).
+- **Path C — animate an existing video clip.** The user already has the motion — a
+  rendered animation, a screen capture, a generated `*.mp4` — and wants it as a
+  looping, transparent web asset (e.g. "use the first 2 seconds, drop the
+  background, give me a moving SVG/WebP/GIF"). Skip generation: pull frames from the
+  clip, key the background with the **ML keyer** (a real video's subject is rarely
+  separable by color), montage, then convert. See
+  [Path C](#path-c-convert-a-video-clip-into-a-looping-web-asset).
 
 ## Choose a generation mode (Path A) — this matters a lot
 
@@ -236,6 +252,75 @@ one pose set for one motion component (e.g. breathing + blink) and another for a
 second (e.g. weight sway), generate each, concatenate the frame folders, then
 normalize + interpolate the combined set as one loop.
 
+## Path C: convert a video clip into a looping web asset
+
+Use this when the user already has the **motion** in a video and just wants it as a
+transparent, looping asset — no generation, no Gemini key needed. The pipeline:
+
+```
+video clip ──(video_to_frames.py)──▶ frames ──(remove_bg_ml.py)──▶ transparent frames
+   ──(magick montage)──▶ sheet ──(spritesheet_to_animation.py --keep-bg)──▶ SVG · WebP · GIF
+```
+
+**Step 1 — pull the frames you want.** Keep the source frame rate so playback
+matches the clip (that's what preserves the original fluidity — don't drop frames):
+
+```bash
+python3 scripts/video_to_frames.py CLIP.mp4 frames_raw/ \
+  --start 0 --duration 2 --size 800     # first 2s, square 800px
+```
+
+It prints the frame count and the grid options (cols×rows) that tile evenly — e.g.
+48 frames → `8x6`. (A 24 fps clip × 2 s = 48 frames.)
+
+**Step 2 — key the background with the ML keyer.** A real video's subject usually
+shares colors with the background (a white robot on a light-grey set), so the color
+keyers in `spritesheet_to_animation.py` would eat it. `remove_bg_ml.py` segments by
+**shape**, not color, with U²-Net via onnxruntime (no `rembg` install needed):
+
+```bash
+python3 scripts/remove_bg_ml.py frames_raw/ frames_cut/
+```
+
+First run downloads + caches the model (~176 MB) to
+`~/.config/character-animation/u2net.onnx`. Requires `onnxruntime`, `numpy`,
+`Pillow`. Levers if the matte needs work: `--alpha-floor` (raise toward `0.12` to
+kill a faint halo a same-color background leaves; lower toward `0.03` if a thin part
+like an antenna gets nibbled) and `--alpha-ceil`.
+
+> The ML keyer is **reusable beyond video** — point it at any frames or a single
+> image when the subject can't be separated by color (a white/pale subject on a
+> light background) and a chroma re-shoot isn't possible. Path A/B can use it too.
+
+**Step 3 — montage into a sheet (positions preserved).** Use a plain `montage`, not
+`frames_to_sheet.py`: the latter re-centers and scale-normalizes each frame (right
+for a planted character), which would fight motion that *moves through the frame* —
+a character flying in, a pan. Plain montage keeps every frame exactly where it sat:
+
+```bash
+magick montage frames_cut/f_*.png -tile 8x6 -geometry 800x800+0+0 \
+  -background none sheet.png        # tile = cols x rows from step 1
+```
+
+**Step 4 — convert at the clip's fps.** The frames are already transparent, so pass
+`--keep-bg`:
+
+```bash
+python3 scripts/spritesheet_to_animation.py sheet.png --keep-bg \
+  --cols 8 --rows 6 --fps 24 --display-cell 480 --out-dir OUTDIR --name CHARNAME
+```
+
+Notes:
+- **Preview the cutouts** (montage `frames_cut/` over a checkerboard) before
+  converting — confirm the subject is fully kept, edges are clean, and the early/late
+  frames are noise-free.
+- A clip that is an **entrance** (subject flies in, fades in) won't loop seamlessly —
+  the loop restarts from the empty/first frame. That's expected when you keep a raw
+  time slice; tell the user. For a seamless loop, pick a range whose last frame
+  matches its first, or use a ping-pong (forward then reverse) ordering.
+- For a clip with *small* motion you want even smoother, run `interpolate_frames.py`
+  on `frames_cut/` (chroma `none`) before the montage — see the interpolation section.
+
 ## Convert the sheet → SVG / WebP / GIF
 
 ```bash
@@ -289,7 +374,11 @@ Then show the user the GIF (viewable inline) and report all output paths.
 
 | Symptom | Fix |
 |---|---|
-| Subject is white/pale and gets eaten by bg removal | generate on a chroma bg (`--bg-color "chroma green (#00B140)"`) and key it (`--bg-color "#00B140"`) |
+| Subject is white/pale and gets eaten by bg removal | generate on a chroma bg (`--bg-color "chroma green (#00B140)"`) and key it (`--bg-color "#00B140"`); if you can't re-shoot on chroma (a photo, a **video**, a fixed asset), use the ML keyer: `remove_bg_ml.py` |
+| Subject's color matches the background and no color key works (white robot on white, frames from a photo/video) | `python3 scripts/remove_bg_ml.py IN OUT` — shape-based U²-Net matting, then convert with `--keep-bg` |
+| Faint grey halo around an ML cutout | raise `remove_bg_ml.py --alpha-floor` (e.g. `0.12`) |
+| ML cutout nibbles a thin part (antenna, whisker, cape tip) | lower `--alpha-floor` (e.g. `0.03`) and/or raise `--alpha-ceil` (e.g. `0.98`) |
+| Animating a video looks choppy after keying | you dropped frames — re-extract at the source fps (`video_to_frames.py` without `--fps`) and play back at that fps |
 | Green fringe/spill on edges (chroma key) | raise `--flood-fuzz` (e.g. 20–25); green-spill suppression is automatic |
 | White halo / fringe around the subject (white bg) | raise `--flood-fuzz` (e.g. 16) |
 | Holes punched in bright parts of the subject | lower `--white-key` (e.g. 1–2) or raise `--min-region` |
@@ -308,3 +397,8 @@ Then show the user the GIF (viewable inline) and report all output paths.
 - It's a raster animation inside an SVG container: crisp up to roughly the
   `--display-cell` size, and it softens if scaled much larger (the source frames
   aren't vector art).
+- The ML keyer (`remove_bg_ml.py`, Path C) needs `onnxruntime`, `numpy` and
+  `Pillow`, and downloads the U²-Net model once to
+  `~/.config/character-animation/u2net.onnx` (override via `--model` or
+  `$CHARACTER_ANIM_U2NET`). It runs on CPU — fine for a couple hundred frames.
+  See the worked example in `examples/superhero-mascot/`.

@@ -42,8 +42,12 @@ transparent, looping, and generated from the one image on the left.
     smoke) where natural frame drift reads as life.
   - **Per-frame** (one call per frame, edited from a fixed "base plate") for **rigid /
     articulated** characters (robots, humans, mascots) that need a consistent body.
-- **Background keying** — white-background connected-components keyer *and* a chroma-key
-  path (green screen) for light/white characters, with green-spill suppression.
+- **Video → animation (Path C).** Already have the motion in a clip? Pull a time range
+  (e.g. the first 2 s), drop the background, and get the same looping SVG + WebP + GIF —
+  no generation, no API key. See the [video use case](examples/superhero-mascot/).
+- **Background keying** — white-background connected-components keyer, a chroma-key path
+  (green screen) with green-spill suppression, **and** a shape-based **ML keyer** (U²-Net)
+  for subjects color can't separate (a white robot on a white background, photos, video).
 - **Natural, fluid motion** — variable per-frame timing (ease-in/ease-out), and optional
   **motion interpolation** (ffmpeg `minterpolate`) to synthesize smooth in-betweens.
 - **Self-contained output** — the moving SVG embeds the frames; one file, loops in any
@@ -61,11 +65,19 @@ character image + motion description
    moving SVG  +  animated WebP  +  animated GIF   (transparent, looping)
 ```
 
+Or skip generation entirely and start from a **video** (Path C):
+
+```
+video clip ──▶ extract frames ──▶ ML background removal (U²-Net) ──▶ montage
+        ──▶ moving SVG  +  animated WebP  +  animated GIF   (transparent, looping)
+```
+
 ## Installation
 
 **Requirements:** [Claude Code](https://docs.claude.com/en/docs/claude-code),
-Python 3, **ImageMagick 7** (`magick`), **ffmpeg** (for interpolation), and a
-**Google Gemini API key**.
+Python 3, **ImageMagick 7** (`magick`), **ffmpeg** (for interpolation and video
+input), and a **Google Gemini API key** (only for generation — Path C / video needs
+no key). The ML keyer (Path C) additionally uses `onnxruntime`, `numpy` and `Pillow`.
 
 ```bash
 # 1. Clone and install the skill for Claude Code
@@ -110,6 +122,13 @@ python3 scripts/spritesheet_to_animation.py sheet.png --keep-bg --cols 6 --rows 
 
 # Fluidity — interpolate a few keyframes into many in-between frames
 python3 scripts/interpolate_frames.py norm_frames interp_frames --factor 4 --chroma "#00B140"
+
+# Path C — start from a video: first 2s → ML background removal → looping asset
+python3 scripts/video_to_frames.py clip.mp4 frames_raw/ --start 0 --duration 2 --size 800
+python3 scripts/remove_bg_ml.py frames_raw/ frames_cut/
+magick montage frames_cut/f_*.png -tile 8x6 -geometry 800x800+0+0 -background none sheet.png
+python3 scripts/spritesheet_to_animation.py sheet.png --keep-bg --cols 8 --rows 6 \
+  --fps 24 --out-dir out --name mascot
 ```
 
 See **[SKILL.md](SKILL.md)** for the full workflow, mode selection, and every option.
@@ -139,6 +158,22 @@ The animation principles behind this (timing & spacing, overlapping action, blin
 are summarized with sources in
 [`references/animation-fluidity.md`](references/animation-fluidity.md).
 
+## Use case: a video clip → looping web asset (Path C)
+
+Sometimes you already have the motion — a rendered animation or a generated `*.mp4` —
+and just want it as a transparent, looping website asset. Path C does exactly that, with
+**no generation** and **no API key**.
+
+| Input video | Output (background removed) |
+|:---:|:---:|
+| <img src="examples/superhero-mascot/source-still.png" width="240" alt="A still from a source video: a white and purple superhero mascot flying, on a light-grey background"> | <img src="examples/superhero-mascot/hero-mascot.gif" width="240" alt="The mascot as a looping, transparent animation built from the first two seconds of the video"> |
+| 1440×1440, 24 fps, light-grey set | first **2 s** → 48 frames @ 24 fps, true alpha |
+
+The mascot's body is white and the background is near-white, so no color key can separate
+them. The **ML keyer** (`remove_bg_ml.py`, U²-Net via onnxruntime) segments by *shape*
+instead, and keeping the source 24 fps preserves the original flight motion. Full
+walkthrough and reproduce-it commands: **[`examples/superhero-mascot/`](examples/superhero-mascot/)**.
+
 ## Nano Banana 2 notes
 
 - **Model id:** `gemini-3.1-flash-image` (a.k.a. **Nano Banana 2**, Gemini 3.1 Flash Image).
@@ -160,12 +195,15 @@ character-animation-skill/
 │   ├── generate_posed_frames.py     # Mode 2: per-frame editing from a base plate
 │   ├── frames_to_sheet.py           # normalize + lock scale/position into a grid
 │   ├── interpolate_frames.py        # motion interpolation for fluid in-betweens
+│   ├── video_to_frames.py           # Path C: extract a time range from a video
+│   ├── remove_bg_ml.py              # ML keyer: U²-Net shape-based bg removal
 │   └── spritesheet_to_animation.py  # any sheet → SVG + WebP + GIF (eased timing)
 ├── references/
 │   ├── nano-banana-2.md             # Nano Banana 2 / Gemini image API reference
 │   └── animation-fluidity.md        # cited research: natural, fluid animation
 └── examples/
     ├── robot/                       # case-study assets (original + wave + idle)
+    ├── superhero-mascot/            # Path C: video → looping web asset (source + GIF)
     └── octopus-animated.svg         # Mode 1 example (organic subject)
 ```
 
@@ -185,9 +223,19 @@ and GIF** with transparency.
 embedded, loops in any browser), an **animated WebP** with true alpha, and an **animated
 GIF**. The cleaned transparent sprite sheet is saved too.
 
-**Does this work without Claude Code?** Yes. The Python scripts run standalone — they only
-need a Gemini API key, ImageMagick 7, and ffmpeg. The skill packaging is what lets Claude
-Code drive them from natural-language requests.
+**Can I turn a video into an animated asset?** Yes — that's **Path C**. Extract a time
+range with `video_to_frames.py`, remove the background with the shape-based ML keyer
+`remove_bg_ml.py` (no `rembg` needed — just `onnxruntime`), montage, and convert with
+`--keep-bg`. No Gemini key required. Worked example: [`examples/superhero-mascot/`](examples/superhero-mascot/).
+
+**My subject is white/pale on a light background and the keyer eats it — what now?** Use
+the ML keyer (`remove_bg_ml.py`), which separates by shape rather than color. It also
+handles photos and video frames where you can't re-shoot on a green screen.
+
+**Does this work without Claude Code?** Yes. The Python scripts run standalone — generation
+needs a Gemini API key, and everything needs ImageMagick 7; ffmpeg + onnxruntime cover
+interpolation and the video/ML path. The skill packaging is what lets Claude Code drive
+them from natural-language requests.
 
 **Why Nano Banana 2 instead of Nano Banana Pro?** Nano Banana 2 (`gemini-3.1-flash-image`) is
 fast and inexpensive with near-Pro quality. Nano Banana Pro (`gemini-3-pro-image`) preserves
